@@ -10,7 +10,7 @@ const methodOverride = require('method-override');
 const path = require('path');
 
 const { query, sessionOptions, testConnection } = require('./src/db');
-const { cleanEnvValue } = require('./src/config/db-config');
+const { cleanEnvValue, getDbConfig } = require('./src/config/db-config');
 const { attachLocals } = require('./src/middleware/auth');
 const { migrate } = require('./db/migrate');
 const { seed } = require('./db/seed');
@@ -76,6 +76,35 @@ app.get('/readyz', async (req, res) => {
 });
 
 app.use(helmet({ contentSecurityPolicy: false }));
+
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'src/views/tools.html'));
+});
+
+const escalaPath = '/escala';
+const escalaDatabase = cleanEnvValue(process.env.ESCALA_DB_NAME);
+const escalaUnavailable = (req, res) => {
+  res.status(503).type('text').send('A Escala está temporariamente indisponível.');
+};
+
+if (escalaDatabase && escalaDatabase !== getDbConfig().database &&
+    process.env.ESCALA_DB_USER && process.env.ADMIN_TOKEN) {
+  process.env.BASE_PATH = escalaPath;
+  const escala = require('./escala/server');
+  const escalaReady = escala.init().then(() => true).catch((error) => {
+    console.error('Escala database setup failed:', error.code || error.name);
+    return false;
+  });
+
+  app.use(escalaPath, async (req, res, next) => {
+    if (await escalaReady) return next();
+    escalaUnavailable(req, res);
+  }, escala.router);
+} else {
+  console.warn('Escala requires a separate ESCALA_DB_NAME, ESCALA_DB_USER and ADMIN_TOKEN.');
+  app.use(escalaPath, escalaUnavailable);
+}
+
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use(methodOverride('_method'));
@@ -98,10 +127,6 @@ app.use(
 );
 app.use(flash());
 app.use(attachLocals);
-
-app.get('/', (req, res) => {
-  res.redirect(req.session.user ? '/dashboard' : '/login');
-});
 
 app.use('/', authRoutes);
 app.use('/dashboard', dashboardRoutes);
