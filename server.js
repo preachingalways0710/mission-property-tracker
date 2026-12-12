@@ -87,12 +87,11 @@ const escalaUnavailable = (req, res) => {
   res.status(503).type('text').send('A Escala está temporariamente indisponível.');
 };
 
-if (escalaDatabase && escalaDatabase !== getDbConfig().database &&
-    process.env.ESCALA_DB_USER && process.env.ADMIN_TOKEN) {
+if (escalaDatabase && escalaDatabase !== getDbConfig().database && process.env.ESCALA_DB_USER) {
   process.env.BASE_PATH = escalaPath;
   const escala = require('./escala/server');
   const escalaReady = escala.init().then(() => true).catch((error) => {
-    console.error('Escala database setup failed:', error.code || error.name);
+    console.error('Escala database setup failed:', error.code || error.message);
     return false;
   });
 
@@ -101,7 +100,7 @@ if (escalaDatabase && escalaDatabase !== getDbConfig().database &&
     escalaUnavailable(req, res);
   }, escala.router);
 } else {
-  console.warn('Escala requires a separate ESCALA_DB_NAME, ESCALA_DB_USER and ADMIN_TOKEN.');
+  console.warn('Escala requires a separate ESCALA_DB_NAME and ESCALA_DB_USER.');
   app.use(escalaPath, escalaUnavailable);
 }
 

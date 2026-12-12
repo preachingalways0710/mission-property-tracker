@@ -10,7 +10,7 @@ if (fs.existsSync(envFile)) {
   }
 }
 const express = require('express');
-const { pool, init, newToken } = require('./db');
+const { pool, init, newToken, hashPassword, checkPassword, DEFAULT_PASSWORD } = require('./db');
 const { generate } = require('./generator');
 
 // Caminho onde o app vive, por exemplo /escala (vazio = raiz do domínio)
@@ -43,14 +43,30 @@ function httpError(status, message) {
 }
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-// ---------- autenticação por link pessoal ----------
+// ---------- autenticação: nome + senha ----------
 async function auth(req, res, next) {
   const token = req.get('x-token');
-  if (!token) return res.status(401).json({ error: 'Abra o link pessoal que você recebeu.' });
-  const me = await one('SELECT id, name, phone, is_admin FROM people WHERE token = ? AND active = 1', [token]);
-  if (!me) return res.status(401).json({ error: 'Link inválido ou desativado.' });
+  if (!token) return res.status(401).json({ error: 'Entre com seu nome e senha.' });
+  const me = await one(
+    `SELECT p.id, p.name, p.phone, p.is_admin, p.password_hash IS NOT NULL AS has_password
+     FROM sessions s JOIN people p ON p.id = s.person_id WHERE s.token = ? AND p.active = 1`,
+    [token]
+  );
+  if (!me) return res.status(401).json({ error: 'Sua sessão terminou. Entre de novo.' });
   req.me = me;
+  req.sessionToken = token;
+  q('UPDATE sessions SET last_seen = NOW() WHERE token = ?', [token]).catch(() => {});
   next();
+}
+
+// Limite de tentativas de senha por pessoa.
+const attempts = new Map();
+function recentAttempts(personId) {
+  const now = Date.now();
+  for (const [id, times] of attempts) {
+    if (now - times.at(-1) >= 10 * 60 * 1000) attempts.delete(id);
+  }
+  return (attempts.get(personId) || []).filter((time) => now - time < 10 * 60 * 1000);
 }
 const adminOnly = (req, res, next) =>
   req.me.is_admin ? next() : res.status(403).json({ error: 'Somente o administrador.' });
@@ -74,7 +90,9 @@ async function teamConfig(teamId, isAdmin) {
      WHERE r.team_id = ? AND r.active = 1`,
     [teamId]
   );
-  const cols = isAdmin ? 'id, name, phone, token, active, is_admin' : 'id, name, active, is_admin';
+  const cols = isAdmin
+    ? 'id, name, phone, active, is_admin, password_hash IS NOT NULL AS has_password'
+    : 'id, name, active, is_admin';
   const all = await q(`SELECT ${cols} FROM people ORDER BY name`);
   const rolesOf = new Map();
   for (const { person_id, role_id } of pr) {
@@ -130,11 +148,57 @@ function isUnavailableFn(unav) {
 
 // ---------- API ----------
 const api = express.Router();
+api.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Lista de nomes para a tela de entrada (só nomes)
+api.get('/login-names', wrap(async (req, res) => {
+  res.json(await q('SELECT id, name FROM people WHERE active = 1 ORDER BY is_admin DESC, name'));
+}));
+
+api.post('/login', wrap(async (req, res) => {
+  const { personId, password } = req.body || {};
+  if (!Number.isSafeInteger(personId) || personId < 1 || typeof password !== 'string') {
+    throw httpError(400, 'Informe seu nome e senha.');
+  }
+  const failures = recentAttempts(personId);
+  if (failures.length >= 10) throw httpError(429, 'Muitas tentativas. Espere alguns minutos.');
+  const p = await one('SELECT id, password_hash, is_admin FROM people WHERE id = ? AND active = 1', [personId]);
+  if (!p || !checkPassword(password, p.password_hash, p.is_admin)) {
+    if (p) attempts.set(personId, [...failures, Date.now()]);
+    throw httpError(401, 'Senha incorreta.');
+  }
+  const token = newToken();
+  await q('INSERT INTO sessions (token, person_id) VALUES (?,?)', [token, p.id]);
+  attempts.delete(personId);
+  res.json({ token });
+}));
+
 api.use(wrap(auth));
+
+api.post('/logout', wrap(async (req, res) => {
+  await q('DELETE FROM sessions WHERE token = ?', [req.sessionToken]);
+  res.json({ ok: true });
+}));
+
+api.post('/password', wrap(async (req, res) => {
+  const { current, next } = req.body || {};
+  const row = await one('SELECT password_hash FROM people WHERE id = ?', [req.me.id]);
+  if (!checkPassword(current, row.password_hash, req.me.is_admin)) throw httpError(400, 'A senha atual está errada.');
+  if (typeof next !== 'string' || next.length < 4 || next.length > 256) {
+    throw httpError(400, 'A nova senha precisa ter de 4 a 256 caracteres.');
+  }
+  await q('UPDATE people SET password_hash = ? WHERE id = ?', [hashPassword(next), req.me.id]);
+  // encerra as outras sessões dele
+  await q('DELETE FROM sessions WHERE person_id = ? AND token <> ?', [req.me.id, req.sessionToken]);
+  res.json({ ok: true });
+}));
 
 api.get('/me', wrap(async (req, res) => {
   const teams = await q('SELECT id, name, slug FROM teams ORDER BY sort, id');
-  res.json({ me: req.me, teams, today: todayStr() });
+  res.json({ me: req.me, teams, today: todayStr(), defaultPassword: req.me.is_admin ? DEFAULT_PASSWORD : undefined });
 }));
 
 api.get('/teams/:teamId/config', wrap(async (req, res) => {
@@ -387,7 +451,8 @@ api.post('/swaps/:id/accept', wrap(async (req, res) => {
 api.post('/people', adminOnly, wrap(async (req, res) => {
   const { name, phone = null } = req.body;
   if (!name?.trim()) throw httpError(400, 'Informe o nome.');
-  const r = await q('INSERT INTO people (name, phone, token) VALUES (?,?,?)', [name.trim(), phone || null, newToken()]);
+  const r = await q('INSERT INTO people (name, phone, token) VALUES (?,?,?)',
+    [name.trim(), phone || null, newToken()]);
   res.json({ id: r.insertId });
 }));
 
@@ -396,7 +461,10 @@ api.put('/people/:id', adminOnly, wrap(async (req, res) => {
   const id = Number(req.params.id);
   if (name != null) await q('UPDATE people SET name = ? WHERE id = ?', [String(name).trim(), id]);
   if (phone !== undefined) await q('UPDATE people SET phone = ? WHERE id = ?', [phone ? String(phone).replace(/\D/g, '') : null, id]);
-  if (active != null) await q('UPDATE people SET active = ? WHERE id = ?', [active ? 1 : 0, id]);
+  if (active != null) {
+    await q('UPDATE people SET active = ? WHERE id = ?', [active ? 1 : 0, id]);
+    if (!active) await q('DELETE FROM sessions WHERE person_id = ?', [id]);
+  }
   if (teamId && Array.isArray(roles)) {
     await q(
       'DELETE pr FROM person_roles pr JOIN roles r ON r.id = pr.role_id WHERE pr.person_id = ? AND r.team_id = ?',
@@ -410,12 +478,15 @@ api.put('/people/:id', adminOnly, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-api.post('/people/:id/new-link', adminOnly, wrap(async (req, res) => {
-  const t = newToken();
-  const p = await one('SELECT is_admin FROM people WHERE id = ?', [req.params.id]);
-  if (p?.is_admin && process.env.ADMIN_TOKEN) throw httpError(400, 'O link do administrador vem de ADMIN_TOKEN.');
-  await q('UPDATE people SET token = ? WHERE id = ?', [t, req.params.id]);
-  res.json({ token: t });
+// Volta a senha para a senha inicial e encerra as sessões dele
+api.post('/people/:id/reset-password', adminOnly, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const person = await one('SELECT is_admin FROM people WHERE id = ?', [id]);
+  if (!person) throw httpError(404, 'Pessoa não encontrada.');
+  if (person.is_admin) throw httpError(400, 'Para a senha do administrador, use "Mudar senha".');
+  await q('UPDATE people SET password_hash = NULL WHERE id = ? AND is_admin = 0', [id]);
+  await q('DELETE FROM sessions WHERE person_id = ?', [id]);
+  res.json({ ok: true });
 }));
 
 api.post('/teams/:teamId/roles', adminOnly, wrap(async (req, res) => {
@@ -456,7 +527,7 @@ const indexHtml = fs
   .replaceAll('{{BASE}}', BASE_PATH);
 const spa = (req, res) => res.type('html').set('Cache-Control', 'no-cache').send(indexHtml);
 router.get('/', spa);
-router.get('/p/:token', spa);
+router.get('/p/:token', (req, res) => res.redirect(BASE_PATH + '/'));
 router.get('/imprimir', spa);
 router.use(express.static(pub, { index: false, maxAge: '1h' }));
 

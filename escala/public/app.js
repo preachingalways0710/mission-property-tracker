@@ -46,6 +46,10 @@
     if (!res.ok) {
       const e = new Error(data.error || 'Erro');
       e.status = res.status;
+      if (res.status === 401 && S.me && path !== '/login') {
+        S.me = null;
+        loginScreen(data.error);
+      }
       throw e;
     }
     return data;
@@ -54,20 +58,14 @@
   // ---------- início ----------
   async function boot() {
     const route = location.pathname.slice(BP.length) || '/';
-    const m = route.match(/^\/p\/([\w-]+)/);
-    if (m) {
-      try { localStorage.setItem('escala_token', m[1]); } catch (_) {}
-      S.token = m[1];
-      history.replaceState(null, '', BP + '/');
-    } else {
-      try { S.token = localStorage.getItem('escala_token'); } catch (_) {}
-    }
-    if (!S.token) return noLink();
+    try { S.token = localStorage.getItem('escala_token'); } catch (_) {}
+    if (!S.token) return loginScreen();
     try {
       const r = await api('/me');
-      Object.assign(S, { me: r.me, teams: r.teams, today: r.today });
+      Object.assign(S, { me: r.me, teams: r.teams, today: r.today, defaultPassword: r.defaultPassword });
     } catch (e) {
-      return noLink(e.message);
+      if (e.status === 401) return loginScreen();
+      throw e;
     }
     S.teamId = S.teams[0]?.id;
     const params = new URLSearchParams(location.search);
@@ -80,14 +78,86 @@
     render();
   }
 
-  function noLink(msg) {
+  function setToken(t) {
+    S.token = t;
+    try { t ? localStorage.setItem('escala_token', t) : localStorage.removeItem('escala_token'); } catch (_) {}
+  }
+
+  async function loginScreen(msg) {
+    S.me = null;
+    setToken(null);
+    let names = [];
+    try { names = await api('/login-names'); } catch (_) {}
+    let last = null;
+    try { last = localStorage.getItem('escala_last_person'); } catch (_) {}
     $('#app').innerHTML = `
-      <div class="empty-page">
-        <img src="${BP}/icon.svg" width="64" height="64" alt="">
-        <h1>Escala IBBV</h1>
-        <p>${esc(msg || 'Para entrar, abra o link pessoal que você recebeu no WhatsApp.')}</p>
-        <p class="note">Perdeu o link? Peça um novo ao pastor.</p>
+      <div class="login">
+        <form class="login-card" id="loginForm" autocomplete="on">
+          <img src="${BP}/icon.svg" width="56" height="56" alt="">
+          <h1>Escala IBBV</h1>
+          <p class="note">Entre com o seu nome e a sua senha.</p>
+          ${msg ? `<p class="login-err">${esc(msg)}</p>` : ''}
+          <label>Seu nome
+            <select id="lp" class="field" required>
+              <option value="">Escolha o seu nome…</option>
+              ${names.map((n) => `<option value="${n.id}" ${String(n.id) === last ? 'selected' : ''}>${esc(n.name)}</option>`).join('')}
+            </select>
+          </label>
+          <label>Senha
+            <input id="lw" class="field" type="password" inputmode="text" autocomplete="current-password" required>
+          </label>
+          <button class="btn primary big" type="submit">Entrar</button>
+          <p class="note">Esqueceu a senha? Fale com o pastor.</p>
+        </form>
       </div>`;
+    $('#loginForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const personId = Number($('#lp').value);
+      const btn = $('#loginForm button');
+      btn.disabled = true;
+      try {
+        const r = await api('/login', { method: 'POST', body: { personId, password: $('#lw').value } });
+        setToken(r.token);
+        try { localStorage.setItem('escala_last_person', String(personId)); } catch (_) {}
+        await boot();
+      } catch (err) {
+        btn.disabled = false;
+        $('#lw').value = '';
+        toast(err.message, true);
+        $('#lw').focus();
+      }
+    };
+  }
+
+  function accountModal() {
+    modal(`
+      <div class="modal-head"><div><h3>${esc(S.me.name)}</h3><div class="sub">Sua conta</div></div>
+        <button class="btn icon x" data-close aria-label="Fechar">✕</button></div>
+      <form id="pwForm" class="pw-form">
+        <h3 style="font-size:15px">Mudar senha</h3>
+        <label>Senha atual<input class="field" type="password" id="pwCur" autocomplete="current-password" required></label>
+        <label>Nova senha<input class="field" type="password" id="pwNew" autocomplete="new-password" minlength="4" required></label>
+        <label>Repita a nova senha<input class="field" type="password" id="pwNew2" autocomplete="new-password" minlength="4" required></label>
+        <button class="btn primary" type="submit">Salvar nova senha</button>
+      </form>
+      <div class="row-actions" style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">
+        <button class="btn danger" id="logout">Sair</button>
+      </div>`, (o, close) => {
+      $('#pwForm', o).onsubmit = async (e) => {
+        e.preventDefault();
+        if ($('#pwNew', o).value !== $('#pwNew2', o).value) return toast('As duas senhas novas não são iguais.', true);
+        try {
+          await api('/password', { method: 'POST', body: { current: $('#pwCur', o).value, next: $('#pwNew', o).value } });
+          close();
+          toast('Senha alterada.');
+        } catch (err) { toast(err.message, true); }
+      };
+      $('#logout', o).onclick = async () => {
+        try { await api('/logout', { method: 'POST' }); } catch (_) {}
+        close();
+        loginScreen();
+      };
+    });
   }
 
   async function loadAll() {
@@ -142,7 +212,7 @@
       <div class="topbar">
         <div class="brand"><img src="${BP}/icon.svg" alt=""> Escala <small>IBBV</small></div>
         <div class="spacer"></div>
-        <div class="who">${esc(S.me.name)}${admin ? ' · admin' : ''}</div>
+        <button class="who-btn" id="account" aria-label="Minha conta"><span class="av" style="background:${colorOf(S.me.id)}">${esc(initials(S.me.name))}</span><span class="who">${esc(S.me.name)}</span></button>
       </div>
       <nav class="tabs">${tabs.map(([k, l]) => `<button data-tab="${k}" class="${S.view === k ? 'on' : ''}">${l}</button>`).join('')}
         <span style="flex:1"></span>
@@ -150,6 +220,7 @@
       </nav>
       <main id="main"></main>`;
     $$('.tabs [data-tab]').forEach((b) => (b.onclick = () => { S.view = b.dataset.tab; render(); }));
+    $('#account').onclick = accountModal;
     const teamSel = $('#team');
     if (teamSel) teamSel.onchange = async () => { S.teamId = Number(teamSel.value); await loadAll(); render(); };
     if (S.view === 'board') renderBoard();
@@ -507,7 +578,7 @@
       }
       lines.push('');
     }
-    lines.push(`Precisa trocar? Abra o seu link pessoal ou ${BASE.replace(/^https?:\/\//, '')}`);
+    lines.push(`Precisa trocar? Entre em ${BASE.replace(/^https?:\/\//, '')}`);
     return lines.join('\n');
   }
 
@@ -532,7 +603,7 @@
   // ---------- configurações ----------
   function settingsModal(tab) {
     const roles = S.cfg.roles;
-    const personLink = (p) => `${BASE}/p/${p.token}`;
+    const inviteText = (p) => `Olá, ${p.name}! A escala de cultos da IBBV agora está no site ${BASE}/ . Para entrar, escolha o seu nome e use a senha ${S.defaultPassword}. Depois você pode mudar a senha tocando no seu nome, no alto da tela.`;
     const panes = {
       people: () => `
         ${S.cfg.people.filter((p) => !p.is_admin || p.roles.length).map((p) => `
@@ -546,16 +617,16 @@
               <label style="margin-left:auto"><input type="checkbox" class="active" ${p.active ? 'checked' : ''}> Ativo</label></div>
             <div class="row-actions" style="margin-top:0">
               <button class="btn small primary save">Salvar</button>
-              <button class="btn small copy">Copiar link</button>
-              ${p.phone ? `<a class="btn small green" target="_blank" rel="noopener" href="https://wa.me/${esc(p.phone)}?text=${encodeURIComponent(`Olá, ${p.name}! Este é o seu link da escala de cultos da IBBV. Guarde esta mensagem: ${personLink(p)}`)}">Enviar link</a>` : ''}
-              <button class="btn small newlink">Novo link</button>
+              <span class="flag ${p.has_password ? 'ok' : 'warn'}" style="align-self:center">${p.has_password ? 'senha própria' : `senha inicial (${esc(S.defaultPassword)})`}</span>
+              ${p.has_password ? '<button class="btn small resetpw">Redefinir senha</button>' : ''}
+              ${p.phone ? `<a class="btn small green" target="_blank" rel="noopener" href="https://wa.me/${esc(p.phone)}?text=${encodeURIComponent(inviteText(p))}">Avisar no WhatsApp</a>` : ''}
             </div>
           </div>`).join('')}
         <div class="cfg-line" style="margin-top:14px">
           <input class="field" id="newName" placeholder="Nome do novo irmão">
           <button class="btn primary" id="addPerson">Adicionar</button>
         </div>
-        <p class="note">O link é a entrada de cada um: quem tem o link vê a escala, marca quando não pode e aceita trocas. "Novo link" desativa o antigo.</p>`,
+        <p class="note">Cada um entra escolhendo o próprio nome. A senha inicial é ${esc(S.defaultPassword)}; cada um pode mudar a sua tocando no próprio nome, no alto da tela. "Redefinir senha" volta para ${esc(S.defaultPassword)}. Coloque o WhatsApp (55 + DDD + número) para enviar o convite.</p>`,
       roles: () => `
         ${roles.map((r, i) => `<div class="cfg-line" data-rid="${r.id}">
           <input class="field rname" value="${esc(r.name)}">
@@ -610,13 +681,10 @@
             refresh('people');
           } catch (e) { toast(e.message, true); }
         };
-        $('.copy', box).onclick = async () => {
-          try { await navigator.clipboard.writeText(personLink(p)); toast('Link copiado.'); }
-          catch (_) { prompt('Copie o link:', personLink(p)); }
-        };
-        $('.newlink', box).onclick = async () => {
-          if (!confirm(`Criar um novo link para ${p.name}? O link antigo deixa de funcionar.`)) return;
-          try { await api(`/people/${pid}/new-link`, { method: 'POST' }); toast('Novo link criado.'); refresh('people'); }
+        const rp = $('.resetpw', box);
+        if (rp) rp.onclick = async () => {
+          if (!confirm(`Voltar a senha de ${p.name} para ${S.defaultPassword}?`)) return;
+          try { await api(`/people/${pid}/reset-password`, { method: 'POST' }); toast(`Senha de ${p.name} voltou para ${S.defaultPassword}.`); refresh('people'); }
           catch (e) { toast(e.message, true); }
         };
       });
@@ -707,9 +775,9 @@
         await api('/swaps', { method: 'POST', body: { serviceId, roleId } });
         S.my = await api('/my');
         renderMine();
-        const text = `Preciso de troca: *${m.role}*, ${m.weekday} ${ddmm(m.date)} (${m.label}). Quem puder assumir, abra o seu link da escala e toque em "Assumir".`;
+        const text = `Preciso de troca: *${m.role}*, ${m.weekday} ${ddmm(m.date)} (${m.label}). Quem puder assumir, entre em ${BASE.replace(/^https?:\/\//, '')} e toque em "Assumir".`;
         modal(`
-          <div class="modal-head"><div><h3>Pedido enviado</h3><div class="sub">Quem puder assumir verá o pedido no link dele. Avise no grupo para agilizar.</div></div>
+          <div class="modal-head"><div><h3>Pedido enviado</h3><div class="sub">Quem puder assumir verá o pedido quando entrar na escala. Avise no grupo para agilizar.</div></div>
           <button class="btn icon x" data-close aria-label="Fechar">✕</button></div>
           <div class="row-actions"><a class="btn green" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(text)}">Avisar no WhatsApp</a></div>`);
       } catch (e) { toast(e.message, true); }
@@ -805,7 +873,7 @@
         <header><div class="church">Igreja Batista Bíblica do Vale</div><h1>${esc(team.name)} · ${monthName(S.ym)}</h1></header>
         <table class="escala"><thead><tr><th>Data</th><th>Culto</th>${cfg.roles.map((r) => `<th>${esc(r.name)}</th>`).join('')}</tr></thead>
         <tbody>${rows}</tbody></table>
-        <footer>Não pode servir no seu dia? Peça troca pelo seu link pessoal da escala.</footer>
+        <footer>Não pode servir no seu dia? Entre em ${esc(BASE.replace(/^https?:\/\//, ''))} e peça troca.</footer>
       </div>`;
   }
 
